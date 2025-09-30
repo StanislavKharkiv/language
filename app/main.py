@@ -1,71 +1,68 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-import requests, os
+from enum import Enum
+import httpx
+import os
+import json
 
 app = FastAPI()
 
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 
+class ModelName(str, Enum):
+    mistral = "mistral"
+    llama2_13b = "llama2:13b"
+    neural_chat = "neural-chat"
 
 class TranslateRequest(BaseModel):
     text: str
-    target_lang: str = "English"
-    model: str = "mistral"  # можно выбрать: mistral, llama2:13b, phi3 ...
+    target_lang: str
+    model: ModelName
+
+
+class TranslateResponse(BaseModel):
+    model: str
+    target_lang: str
+    translation: str
+
 
 @app.get("/")
 def root():
     return {"message": "Python + Ollama is running"}
 
-@app.post("/translate")
-def translate(req: TranslateRequest):
+
+@app.post("/translate", response_model=TranslateResponse)
+async def translate(req: TranslateRequest):
     prompt = f"Translate this text into {req.target_lang}: {req.text}"
 
-    response = requests.post(
-        f"{OLLAMA_HOST}/api/generate",
-        json={"model": req.model, "prompt": prompt},
-        stream=True
-    )
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(
+                f"{OLLAMA_HOST}/api/generate",
+                json={"model": req.model, "prompt": prompt},
+                timeout=60.0
+            )
+            response.raise_for_status()
+        except httpx.RequestError as e:
+            raise HTTPException(status_code=500, detail=f"Ollama request failed: {e}")
 
+    # Parse streaming-like JSON safely
     result = ""
-    for line in response.iter_lines():
-        if line:
-            chunk = line.decode("utf-8")
-            if '"response":"' in chunk:
-                part = chunk.split('"response":"')[1].split('"')[0]
-                result += part
+    for line in response.text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line)
+            if "response" in data:
+                result += data["response"]
+        except json.JSONDecodeError:
+            continue
 
-    return {
-        "model": req.model,
-        "target_lang": req.target_lang,
-        "translation": result.strip()
-    }
+    if not result:
+        raise HTTPException(status_code=500, detail="No translation received from Ollama")
 
-# from fastapi import FastAPI
-# import requests, os
-
-# app = FastAPI()
-
-# OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-
-# @app.get("/")
-# def root():
-#     return {"message": "Python + Ollama is running"}
-
-# @app.get("/translate")
-# def translate(text: str, target_lang: str = "English"):
-#     prompt = f"Translate this text into {target_lang}: {text}"
-
-#     response = requests.post(
-#         f"{OLLAMA_HOST}/api/generate",
-#         json={"model": "mistral", "prompt": prompt}
-#     )
-
-#     result = ""
-#     for line in response.iter_lines():
-#         if line:
-#             chunk = line.decode("utf-8")
-#             if '"response":"' in chunk:
-#                 part = chunk.split('"response":"')[1].split('"')[0]
-#                 result += part
-
-#     return {"translation": result}
+    return TranslateResponse(
+        model=req.model,
+        target_lang=req.target_lang,
+        translation=result.strip()
+    )
